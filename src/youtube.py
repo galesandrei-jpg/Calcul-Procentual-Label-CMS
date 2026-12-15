@@ -1,21 +1,23 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import streamlit as st
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 
 YOUTUBE_API_RETRIES = 5
+REPORT_CURRENCY = "EUR"
 
 
 @dataclass
 class YoutubeConfig:
     content_owner: str
     on_behalf_of_content_owner: Optional[str] = None
-    currency: str = "EUR"
+    currency: str = REPORT_CURRENCY
 
 
 def _build_credentials_from_secrets() -> Credentials:
@@ -148,6 +150,22 @@ def get_channel_titles(channel_ids: List[str]) -> Dict[str, str]:
     return titles
 
 
+def _query_revenue(
+    yta, cfg: YoutubeConfig, *, currency: Optional[str] = None, **params
+) -> dict:
+    """Ask YouTube for EUR on every request. Omitting currency would default to USD."""
+    for code in (cfg.currency, currency):
+        if code and code.upper() != REPORT_CURRENCY:
+            raise ValueError("CMS revenue reports only support EUR.")
+
+    request = yta.reports().query(
+        ids=f"contentOwner=={cfg.content_owner}",
+        currency=REPORT_CURRENCY,
+        **params,
+    )
+    return request.execute(num_retries=YOUTUBE_API_RETRIES)
+
+
 def query_channel_revenue_for_month(
     yta,
     cfg: YoutubeConfig,
@@ -156,99 +174,18 @@ def query_channel_revenue_for_month(
     group_id: str,
     country: Optional[str] = None,
 ) -> Dict[str, Dict[str, float]]:
-    """
-    Query per-channel revenue for a single month within a group.
-
-    Returns dict: {channel_id: {metric_name: value}}
-
-    Metrics returned (normalized keys):
-    - estimatedRevenue
-    - estimatedAdRevenue
-    - estimatedRedPartnerRevenue
-
-    If country is specified, filters to that country only.
-    Falls back to 2 metrics if 3-metric query fails, computing Premium = Revenue - Ad.
-    """
-    import datetime as dt
+    """Query the same EUR channel metrics for one complete calendar month."""
     import calendar
-    import time
-    from googleapiclient.errors import HttpError
+    import datetime as dt
 
-    start_date = dt.date(year, month, 1).isoformat()
-    # End date must be the last day of the month for channel dimension queries
     last_day = calendar.monthrange(year, month)[1]
-    end_date = dt.date(year, month, last_day).isoformat()
-
-    filters = [f"group=={group_id}"]
-    if country:
-        filters.append(f"country=={country}")
-    filters_str = ";".join(filters)
-
-    def _do_query(metrics_str: str) -> dict:
-        kwargs = dict(
-            ids=f"contentOwner=={cfg.content_owner}",
-            startDate=start_date,
-            endDate=end_date,
-            metrics=metrics_str,
-            dimensions="channel",
-            filters=filters_str,
-            currency="USD",
-        )
-        # Retry up to 3 times for 500 errors
-        for attempt in range(3):
-            try:
-                return yta.reports().query(**kwargs).execute()
-            except HttpError as e:
-                if e.resp.status == 500 and attempt < 2:
-                    time.sleep(2 * (attempt + 1))  # 2s, 4s backoff
-                    continue
-                # On last attempt or non-500, try without currency
-                if "currency" in kwargs:
-                    kwargs.pop("currency")
-                    try:
-                        return yta.reports().query(**kwargs).execute()
-                    except HttpError:
-                        if attempt < 2:
-                            time.sleep(2 * (attempt + 1))
-                            continue
-                        raise
-                raise
-            except TypeError:
-                kwargs.pop("currency", None)
-                return yta.reports().query(**kwargs).execute()
-
-    def _parse_response(resp: dict) -> Dict[str, Dict[str, float]]:
-        column_headers = [h.get("name", "") for h in (resp.get("columnHeaders", []) or [])]
-        rows = resp.get("rows", []) or []
-        result: Dict[str, Dict[str, float]] = {}
-        for row in rows:
-            channel_id = str(row[0])
-            metrics_dict = {}
-            for idx, header in enumerate(column_headers):
-                if idx == 0:
-                    continue
-                metrics_dict[header] = float(row[idx] or 0.0)
-            result[channel_id] = metrics_dict
-        return result
-
-    # Try with all 3 metrics first
-    try:
-        resp = _do_query("estimatedRevenue,estimatedAdRevenue,estimatedRedPartnerRevenue")
-        return _parse_response(resp)
-    except HttpError:
-        pass
-
-    # Fallback: query with just 2 metrics, compute Premium = Revenue - Ad
-    resp = _do_query("estimatedRevenue,estimatedAdRevenue")
-    result = _parse_response(resp)
-
-    # Add computed estimatedRedPartnerRevenue
-    for cid, metrics_dict in result.items():
-        rev = metrics_dict.get("estimatedRevenue", 0.0)
-        ad = metrics_dict.get("estimatedAdRevenue", 0.0)
-        metrics_dict["estimatedRedPartnerRevenue"] = rev - ad
-
-    return result
+    return query_channel_revenue_for_period(
+        yta, cfg,
+        start_date=dt.date(year, month, 1).isoformat(),
+        end_date=dt.date(year, month, last_day).isoformat(),
+        group_id=group_id,
+        country=country,
+    )
 
 
 def query_channel_revenue_for_period(
@@ -275,82 +212,42 @@ def query_channel_revenue_for_period(
       - estimatedAdRevenue
       - estimatedRedPartnerRevenue
 
-    If country is specified, filters to that country only.
-    Falls back to 2 metrics if the 3-metric query fails, computing
-    Premium = Revenue - Ad.
+    If YouTube rejects the metric combination, request Premium separately.
+    All three amounts come from YouTube in EUR.
     """
-    import time
-    from googleapiclient.errors import HttpError
-
     filters = [f"group=={group_id}"]
     if country:
         filters.append(f"country=={country}")
-    filters_str = ";".join(filters)
 
-    def _do_query(metrics_str: str) -> dict:
-        kwargs = dict(
-            ids=f"contentOwner=={cfg.content_owner}",
+    def fetch_metrics(metrics: str) -> Dict[str, Dict[str, float]]:
+        resp = _query_revenue(
+            yta, cfg,
             startDate=start_date,
             endDate=end_date,
-            metrics=metrics_str,
+            metrics=metrics,
             dimensions="channel",
-            filters=filters_str,
-            currency="USD",
+            filters=";".join(filters),
         )
-        # Retry up to 3 times for 500 errors
-        for attempt in range(3):
-            try:
-                return yta.reports().query(**kwargs).execute()
-            except HttpError as e:
-                if e.resp.status == 500 and attempt < 2:
-                    time.sleep(2 * (attempt + 1))  # 2s, 4s backoff
-                    continue
-                # On last attempt or non-500, try without currency
-                if "currency" in kwargs:
-                    kwargs.pop("currency")
-                    try:
-                        return yta.reports().query(**kwargs).execute()
-                    except HttpError:
-                        if attempt < 2:
-                            time.sleep(2 * (attempt + 1))
-                            continue
-                        raise
-                raise
-            except TypeError:
-                kwargs.pop("currency", None)
-                return yta.reports().query(**kwargs).execute()
+        headers = [h["name"] for h in (resp.get("columnHeaders") or [])]
+        return {
+            str(row[0]): {
+                name: float(value or 0.0)
+                for name, value in zip(headers[1:], row[1:])
+            }
+            for row in (resp.get("rows") or [])
+        }
 
-    def _parse_response(resp: dict) -> Dict[str, Dict[str, float]]:
-        column_headers = [h.get("name", "") for h in (resp.get("columnHeaders", []) or [])]
-        rows = resp.get("rows", []) or []
-        result: Dict[str, Dict[str, float]] = {}
-        for row in rows:
-            channel_id = str(row[0])
-            metrics_dict = {}
-            for idx, header in enumerate(column_headers):
-                if idx == 0:
-                    continue
-                metrics_dict[header] = float(row[idx] or 0.0)
-            result[channel_id] = metrics_dict
-        return result
-
-    # Try with all 3 metrics first
     try:
-        resp = _do_query("estimatedRevenue,estimatedAdRevenue,estimatedRedPartnerRevenue")
-        return _parse_response(resp)
-    except HttpError:
-        pass
+        return fetch_metrics("estimatedRevenue,estimatedAdRevenue,estimatedRedPartnerRevenue")
+    except HttpError as exc:
+        if exc.resp.status != 400:
+            raise
 
-    # Fallback: query with just 2 metrics, compute Premium = Revenue - Ad
-    resp = _do_query("estimatedRevenue,estimatedAdRevenue")
-    result = _parse_response(resp)
-
-    # Add computed estimatedRedPartnerRevenue
-    for cid, metrics_dict in result.items():
-        rev = metrics_dict.get("estimatedRevenue", 0.0)
-        ad = metrics_dict.get("estimatedAdRevenue", 0.0)
-        metrics_dict["estimatedRedPartnerRevenue"] = rev - ad
-
+    # Obtain the actual Premium metric even when it cannot be queried with ads.
+    result = fetch_metrics("estimatedRevenue,estimatedAdRevenue")
+    premium = fetch_metrics("estimatedRedPartnerRevenue")
+    for channel_id, metrics in premium.items():
+        result.setdefault(channel_id, {}).update(metrics)
     return result
 
 
@@ -363,33 +260,11 @@ def query_monthly_estimated_revenue(
     country: Optional[str] = None,
     currency: Optional[str] = None,
 ) -> Dict[str, float]:
-    currency_code = (currency or cfg.currency or "EUR").upper()
-
+    """Get monthly group revenue in EUR, optionally filtered by country."""
     filters = [f"group=={group_id}"]
     if country:
         filters.append(f"country=={country}")
-    filters_str = ";".join(filters)
-
-    kwargs = dict(
-        ids=f"contentOwner=={cfg.content_owner}",
-        startDate=startDate,
-        endDate=endDate,
-        metrics="estimatedRevenue",
-        dimensions="month",
-        filters=filters_str,
-        currency=currency_code,
-    )
-
-    try:
-        resp = yta.reports().query(**kwargs).execute(num_retries=YOUTUBE_API_RETRIES)
-    except TypeError:
-        kwargs.pop("currency", None)
-        resp = yta.reports().query(**kwargs).execute(num_retries=YOUTUBE_API_RETRIES)
-
-    out: Dict[str, float] = {}
-    for month_str, revenue in (resp.get("rows", []) or []):
-        out[str(month_str)] = float(revenue or 0.0)
-    return out
+    return _monthly_revenue(yta, cfg, startDate, endDate, filters, currency)
 
 
 def query_monthly_total_cms_revenue(
@@ -400,35 +275,22 @@ def query_monthly_total_cms_revenue(
     country: Optional[str] = None,
     currency: Optional[str] = None,
 ) -> Dict[str, float]:
-    """
-    Query total CMS revenue per month across the entire content owner,
-    WITHOUT any group filter. Optionally filtered by country.
-    Returns {YYYY-MM: revenue}.
-    """
-    currency_code = (currency or cfg.currency or "EUR").upper()
+    """Get monthly owner revenue in EUR, optionally filtered by country."""
+    filters = [f"country=={country}"] if country else []
+    return _monthly_revenue(yta, cfg, startDate, endDate, filters, currency)
 
-    filters_list = []
-    if country:
-        filters_list.append(f"country=={country}")
 
-    kwargs = dict(
-        ids=f"contentOwner=={cfg.content_owner}",
+def _monthly_revenue(
+    yta, cfg: YoutubeConfig, startDate: str, endDate: str, filters: List[str], currency: Optional[str]
+) -> Dict[str, float]:
+    params = {"filters": ";".join(filters)} if filters else {}
+    resp = _query_revenue(
+        yta, cfg,
         startDate=startDate,
         endDate=endDate,
         metrics="estimatedRevenue",
         dimensions="month",
-        currency=currency_code,
+        currency=currency,
+        **params,
     )
-    if filters_list:
-        kwargs["filters"] = ";".join(filters_list)
-
-    try:
-        resp = yta.reports().query(**kwargs).execute(num_retries=YOUTUBE_API_RETRIES)
-    except TypeError:
-        kwargs.pop("currency", None)
-        resp = yta.reports().query(**kwargs).execute(num_retries=YOUTUBE_API_RETRIES)
-
-    out: Dict[str, float] = {}
-    for month_str, revenue in (resp.get("rows", []) or []):
-        out[str(month_str)] = float(revenue or 0.0)
-    return out
+    return {str(month): float(value or 0.0) for month, value in (resp.get("rows") or [])}
