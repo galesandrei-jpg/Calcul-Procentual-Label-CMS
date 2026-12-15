@@ -103,10 +103,9 @@ def col_index_to_letter(col_idx: int) -> str:
 # -----------------------------
 st.title("YouTube CMS Revenue → Google Sheets")
 st.caption(
-    "Pulls monthly **estimatedRevenue** for 3 CMS groups (Total + US), "
-    "aggregates 7 CMS Deals groups, fetches total CMS revenue, computes formulas, "
-    "and writes into a Google Sheet. "
-    "Supports any year/month range and can auto-create missing month rows chronologically."
+    "All revenue comes directly from YouTube Analytics in **EUR**, including US revenue. "
+    "This report writes monthly group totals, CMS Deals, and overall CMS revenue "
+    "to Google Sheets for the selected months."
 )
 
 with st.expander("1) Configuration (from secrets)", expanded=True):
@@ -159,7 +158,7 @@ with st.expander("1) Configuration (from secrets)", expanded=True):
     g3_id = st.text_input("Group 3 ID", value=default_groups.get("group3_id", ""))
 
     # CMS Deals groups (display only, hardcoded)
-    st.subheader("CMS Deals groups (7 groups, aggregated into columns K & L)")
+    st.subheader(f"CMS Deals groups ({len(CMS_DEALS_GROUPS)} groups, aggregated into columns K & L)")
     for name, gid in CMS_DEALS_GROUPS:
         st.text(f"  • {name}: {gid}")
 
@@ -252,7 +251,7 @@ with st.expander("2) Select months (any year) + auto-create missing rows", expan
 
 
 with st.expander("3) Run", expanded=True):
-    run = st.button("Fetch revenue and write to Google Sheet", type="primary")
+    run = st.button("Fetch EUR revenue and write to Google Sheet", type="primary")
 
     if run:
         missing = []
@@ -313,13 +312,6 @@ with st.expander("3) Run", expanded=True):
 
             status = st.empty()
 
-            # Ensure month rows exist (optional)
-            if auto_create:
-                status.info("Ensuring month rows exist in the sheet (auto-create enabled)…")
-                month_to_row = ensure_month_rows(ws, selected_months)
-            else:
-                month_to_row = build_month_row_index(ws)
-
             # Month dimension requires start/end to be first day of month
             startDate, endDate = month_range_min_max_for_month_dimension(selected_months)
 
@@ -329,7 +321,6 @@ with st.expander("3) Run", expanded=True):
             results_total: Dict[str, Dict[str, float]] = {}
             results_us: Dict[str, Dict[str, float]] = {}
 
-            # Total steps: 3 original groups × 2 + 7 CMS deals groups × 2 + 2 total CMS = 22
             total_steps = len(groups) * 2 + len(CMS_DEALS_GROUPS) * 2 + 2
             progress = st.progress(0.0)
             done = 0
@@ -362,7 +353,7 @@ with st.expander("3) Run", expanded=True):
                 progress.progress(done / total_steps)
 
             # -------------------------------------------------------
-            # Fetch revenue for 7 CMS Deals groups (Total + US)
+            # Fetch revenue for CMS Deals groups (Total + US)
             # -------------------------------------------------------
             cms_deals_total: Dict[str, Dict[str, float]] = {}  # group_name -> {yyyymm: revenue}
             cms_deals_us: Dict[str, Dict[str, float]] = {}
@@ -422,11 +413,11 @@ with st.expander("3) Run", expanded=True):
             progress.progress(done / total_steps)
 
             # -------------------------------------------------------
-            # Aggregate CMS Deals: sum all 7 groups per month
+            # Aggregate CMS Deals: sum all groups per month
             # -------------------------------------------------------
-            # K values: sum of all 7 groups' total revenue per month
+            # K values: sum of all groups' total revenue per month
             agg_total_per_month: Dict[str, float] = {}
-            # L values: sum of all 7 groups' US revenue × 0.1 per month
+            # L values: sum of all groups' US revenue × 0.1 per month
             agg_us_tax_per_month: Dict[str, float] = {}
 
             for yyyymm in selected_months:
@@ -437,6 +428,13 @@ with st.expander("3) Run", expanded=True):
                     us_sum += cms_deals_us.get(deal_name, {}).get(yyyymm, 0.0)
                 agg_total_per_month[yyyymm] = total_sum
                 agg_us_tax_per_month[yyyymm] = us_sum * 0.1
+
+            # Wait until all EUR queries succeed before inserting rows.
+            if auto_create:
+                status.info("Ensuring month rows exist in the sheet (auto-create enabled)…")
+                month_to_row = ensure_month_rows(ws, selected_months)
+            else:
+                month_to_row = build_month_row_index(ws)
 
             # -------------------------------------------------------
             # Build updates list
@@ -519,19 +517,26 @@ with st.expander("3) Run", expanded=True):
 
             status.info("Writing values and formulas into Google Sheet…")
             batch_write_values(ws, updates)
-            status.success("Done ✅ Sheet updated with revenue data + formulas.")
+            if updates:
+                # Only format the cells this run wrote. Keep the underlying numbers unrounded.
+                cells = [f"{col_index_to_letter(col)}{row}" for row, col, _ in updates]
+                try:
+                    ws.format(cells, {"numberFormat": {"type": "CURRENCY", "pattern": "€#,##0.00"}})
+                except Exception as exc:
+                    st.warning(f"EUR values were saved, but Sheets could not apply the euro format. {exc}")
+                status.success("Done ✅ Sheet updated with EUR revenue and formulas.")
 
             # Show summary
-            st.subheader("Revenue Summary")
+            st.subheader("Revenue Summary (EUR)")
             summary_data = []
             for yyyymm in selected_months:
                 if yyyymm in month_to_row:
                     summary_data.append({
                         "Month": yyyymm,
-                        "Total CMS Revenue (Q)": f"${total_cms_per_month.get(yyyymm, 0.0):,.2f}",
-                        "Total General US (R)": f"${total_cms_us_per_month.get(yyyymm, 0.0):,.2f}",
-                        "Total CMS Deals (K)": f"${agg_total_per_month.get(yyyymm, 0.0):,.2f}",
-                        "CMS Deals US Tax (L)": f"${agg_us_tax_per_month.get(yyyymm, 0.0):,.2f}",
+                        "Total CMS Revenue (Q)": f"€{total_cms_per_month.get(yyyymm, 0.0):,.2f}",
+                        "Total General US (R)": f"€{total_cms_us_per_month.get(yyyymm, 0.0):,.2f}",
+                        "Total CMS Deals (K)": f"€{agg_total_per_month.get(yyyymm, 0.0):,.2f}",
+                        "CMS Deals US Tax (L)": f"€{agg_us_tax_per_month.get(yyyymm, 0.0):,.2f}",
                     })
             if summary_data:
                 st.dataframe(pd.DataFrame(summary_data), use_container_width=True)
