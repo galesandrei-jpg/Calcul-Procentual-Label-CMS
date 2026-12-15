@@ -1,14 +1,15 @@
 import datetime as dt
 import calendar
 import io
-from typing import Dict, List
 
 import pandas as pd
 import streamlit as st
 from openpyxl import load_workbook
+from openpyxl.styles import Alignment
 from openpyxl.utils import get_column_letter
 
 from src.youtube import (
+    REPORT_CURRENCY,
     YoutubeConfig,
     build_yta_service,
     list_group_items,
@@ -22,12 +23,10 @@ st.set_page_config(page_title="CMS Deal Channel Report", layout="wide")
 TEMPLATE_PATH = "template_raport_cms_deal.xlsx"
 
 
-st.title("📋 CMS Deal – Channel Revenue Report")
+st.title(f"📋 CMS Deal – Channel Revenue Report ({REPORT_CURRENCY})")
 st.caption(
-    "Generates per-channel revenue report for a YouTube CMS group over any period "
-    "(single month, quarter, year, or custom range). "
-    "Fetches channel IDs from the group, retrieves revenue metrics aggregated over "
-    "the selected period, and outputs an XLSX file with formulas (columns I–M) from the template."
+    "YouTube Analytics reports both worldwide and US revenue in **EUR**. "
+    "The Excel report calculates US tax and partner shares in euros."
 )
 
 # ----- Configuration -----
@@ -198,19 +197,19 @@ with st.expander("3) Generate Report", expanded=True):
                 rows_data.append({
                     "Channel": cid,
                     "Channel title": title,
-                    "Estimated partner revenue (USD)": t.get("estimatedRevenue", 0.0),
-                    "Estimated partner ad revenue (USD)": t.get("estimatedAdRevenue", 0.0),
-                    "YouTube Premium partner revenue (USD)": t.get("estimatedRedPartnerRevenue", 0.0),
-                    "Total US": u.get("estimatedRevenue", 0.0),
-                    "US Revenue Ad": u.get("estimatedAdRevenue", 0.0),
-                    "US Revenue Premium": u.get("estimatedRedPartnerRevenue", 0.0),
+                    "Estimated partner revenue (EUR)": t.get("estimatedRevenue", 0.0),
+                    "Estimated partner ad revenue (EUR)": t.get("estimatedAdRevenue", 0.0),
+                    "YouTube Premium partner revenue (EUR)": t.get("estimatedRedPartnerRevenue", 0.0),
+                    "Total US (EUR)": u.get("estimatedRevenue", 0.0),
+                    "US Revenue Ad (EUR)": u.get("estimatedAdRevenue", 0.0),
+                    "US Revenue Premium (EUR)": u.get("estimatedRedPartnerRevenue", 0.0),
                 })
 
             df = pd.DataFrame(rows_data)
 
             # Sort by total revenue descending
             df = df.sort_values(
-                "Estimated partner revenue (USD)", ascending=False
+                "Estimated partner revenue (EUR)", ascending=False
             ).reset_index(drop=True)
 
             progress.progress(0.90)
@@ -221,51 +220,55 @@ with st.expander("3) Generate Report", expanded=True):
             wb = load_workbook(TEMPLATE_PATH)
             ws = wb.active
 
-            # Row 2 is the SUM row (formulas already in template)
+            # Row 2 holds the report totals.
             # Data starts at row 3
             DATA_START_ROW = 3
             num_channels = len(df)
             data_end_row = DATA_START_ROW + num_channels - 1
 
-            # Write data columns A–H (columns 1–8)
-            col_mapping = {
-                1: "Channel",
-                2: "Channel title",
-                3: "Estimated partner revenue (USD)",
-                4: "Estimated partner ad revenue (USD)",
-                5: "YouTube Premium partner revenue (USD)",
-                6: "Total US",
-                7: "US Revenue Ad",
-                8: "US Revenue Premium",
-            }
+            # Discard unused template rows, including their old exchange-rate formulas.
+            if ws.max_row > data_end_row:
+                ws.delete_rows(data_end_row + 1, ws.max_row - data_end_row)
 
-            for i, (_, row_data) in enumerate(df.iterrows()):
-                excel_row = DATA_START_ROW + i
-                for col_num, col_name in col_mapping.items():
-                    value = row_data[col_name]
-                    ws.cell(row=excel_row, column=col_num, value=value)
+            # Use the same labels and column order in the preview and workbook.
+            for col, label in enumerate(df.columns, start=1):
+                ws.cell(1, col, label)
+            ws["I1"] = "US Tax (EUR)"
+            ws["J1"] = "Revenue after US tax (EUR)"
+            ws["K1"] = "Net partner revenue (EUR)"
+            ws["L1"] = "Gross HaHaHa Partner Revenue (EUR)"
+            ws["M1"] = "Gross Partner Revenue (EUR)"
+
+            # Override the template's currency formats, including column defaults
+            # and any new rows beyond its original data range.
+            eur_format = '"€"#,##0.00'
+            ws.row_dimensions[1].height = 36
+            for col in range(3, 14):
+                dim = ws.column_dimensions[get_column_letter(col)]
+                dim.number_format = eur_format
+                dim.width = max(dim.width, 19)
+                ws.cell(1, col).alignment = Alignment(wrap_text=True, vertical="center")
+                ws.cell(1, col).number_format = "General"
+                for r in range(2, data_end_row + 1):
+                    ws.cell(r, col).number_format = eur_format
+
+            for r, values in enumerate(df.itertuples(index=False, name=None), start=DATA_START_ROW):
+                for col, value in enumerate(values, start=1):
+                    ws.cell(r, col, value)
 
                 # Write formulas for columns I–M
-                r = excel_row
                 ws.cell(row=r, column=9, value=f"=F{r}*0.1")        # I: US Tax
-                ws.cell(row=r, column=10, value=f"=C{r}-I{r}")       # J: Gross Partner Revenue
-                ws.cell(row=r, column=11, value=f"=J{r}*0.85")       # K: NET Partner Revenue EUR
+                ws.cell(row=r, column=10, value=f"=C{r}-I{r}")       # J: after US tax
+                ws.cell(row=r, column=11, value=f"=J{r}")            # K: already in EUR
                 ws.cell(row=r, column=12, value=f"=K{r}*{partner_pct}%")        # L: Gross HaHaHa Partner Revenue
                 ws.cell(row=r, column=13, value=f"=K{r}-L{r}")       # M: Gross Partner Revenue
 
-            # Update row 2 SUM formulas to cover actual data range
-            ws.cell(row=2, column=9, value=f"=SUM(I{DATA_START_ROW}:I{data_end_row})")
-            ws.cell(row=2, column=10, value=f"=SUM(J{DATA_START_ROW}:J{data_end_row})")
-            ws.cell(row=2, column=11, value=f"=SUM(K{DATA_START_ROW}:K{data_end_row})")
-            ws.cell(row=2, column=12, value=f"=K2*{partner_pct}%")
-            ws.cell(row=2, column=13, value=f"=K2-L2")
-
-            # Also add SUM formulas for columns A–H numeric columns (C–H) in row 2
-            for col_num in range(3, 9):
-                ws.cell(
-                    row=2, column=col_num,
-                    value=f"=SUM({get_column_letter(col_num)}{DATA_START_ROW}:{get_column_letter(col_num)}{data_end_row})"
-                )
+            # Sum the numeric columns and apply the same partner split to the totals.
+            for col in range(3, 12):
+                letter = get_column_letter(col)
+                ws.cell(2, col, f"=SUM({letter}{DATA_START_ROW}:{letter}{data_end_row})")
+            ws["L2"] = f"=K2*{partner_pct}%"
+            ws["M2"] = "=K2-L2"
 
             # Save to BytesIO
             output_buf = io.BytesIO()
@@ -282,11 +285,11 @@ with st.expander("3) Generate Report", expanded=True):
             with col1:
                 st.metric("Channels", num_channels)
             with col2:
-                total_rev = df["Estimated partner revenue (USD)"].sum()
-                st.metric("Total Revenue (USD)", f"${total_rev:,.2f}")
+                total_rev = df["Estimated partner revenue (EUR)"].sum()
+                st.metric("Total Revenue (EUR)", f"€{total_rev:,.2f}")
             with col3:
-                total_us = df["Total US"].sum()
-                st.metric("Total US Revenue (USD)", f"${total_us:,.2f}")
+                total_us = df["Total US (EUR)"].sum()
+                st.metric("Total US Revenue (EUR)", f"€{total_us:,.2f}")
 
             st.dataframe(df, use_container_width=True)
 
@@ -297,7 +300,7 @@ with st.expander("3) Generate Report", expanded=True):
                 period_str = start_str
             else:
                 period_str = f"{start_str}_to_{end_str}"
-            filename = f"cms_deal_report_{period_str}.xlsx"
+            filename = f"cms_deal_report_{period_str}_{REPORT_CURRENCY}.xlsx"
 
             st.download_button(
                 label="📥 Download XLSX Report",
